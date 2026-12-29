@@ -1,0 +1,80 @@
+/// bm25 — IDF-weighted multi-term snippet extraction.
+namespace bm25
+
+/// Default target snippet length, in bytes, excluding ellipses.
+pub const DEFAULT_SNIPPET_BYTES: u64 = 140
+
+/// Maximum bytes trimmed at either end of a snippet to avoid splitting a word.
+priv const MAX_TRIM: u64 = 24
+
+/// Maximum match positions scanned when placing a snippet window.
+priv const MAX_SPOTS: u64 = 256
+
+/// One matched term occurrence inside a text string.
+@derive(Copy, Eq, Show)
+pub struct Spot {
+    pub from: u64
+    pub to: u64
+    pub term: u64
+}
+
+/// Finds up to `MAX_SPOTS` occurrences of `terms` (plus `open` prefix extensions) in `text`.
+pub fn spots_in(text: str, terms: [str], open: Option<u64>) -> Vec<Spot> {
+    let out: Vec<Spot> = []
+    let at: u64 = 0
+    while next_word(text, at) is .Some(w) {
+        for t in 0..terms.len() {
+            if is_word(text, w, terms[t]) || (open == .Some(t) && goes_on(text, w, terms[t])) {
+                out.push(Spot { from: w.from, to: w.to, term: t })
+            }
+        }
+        if out.len() >= MAX_SPOTS { break }
+        at = w.to
+    }
+    out
+}
+
+/// Combined IDF worth of the distinct terms present in `spots`.
+pub fn worth_of(spots: [Spot], idf: [f64]) -> f64 {
+    let seen: Vec<bool> = Vec.filled(idf.len(), false)
+    let sum: f64 = 0.0
+    for s in spots {
+        if !seen[s.term] { sum += idf[s.term] }
+        seen[s.term] = true
+    }
+    sum
+}
+
+/// Extracts a UTF-8-safe single-line snippet of at most roughly `max_bytes` bytes (excluding
+/// leading/trailing `…`) centered on the highest-IDF cluster of `spots`.
+pub fn extract(text: str, spots: [Spot], idf: [f64], max_bytes: u64) -> str {
+    if text.len() <= max_bytes { return text.clone() }
+    let (from, to, best) = (0u64, 0u64, 0.0f64)
+    for i in 0..spots.len() {
+        // Extend from mention `i` to the last mention that adds distinct term worth within `max_bytes`.
+        let (sum, end) = (0.0f64, spots[i].to)
+        for j in i..spots.len() {
+            if j > i && spots[j].to - spots[i].from > max_bytes { break }
+            let more = worth_of(spots[i..j + 1], idf)
+            if more > sum { end = spots[j].to }
+            sum = more
+        }
+        if sum > best || (sum == best && end - spots[i].from < to - from) {
+            from = spots[i].from
+            to = end
+            best = sum
+        }
+    }
+    let start = ((from + to) / 2).saturating_sub(max_bytes / 2)
+    if start + max_bytes > text.len() { start = text.len() - max_bytes }
+    let end = text.floor_char_boundary(start + max_bytes)
+    start = text.floor_char_boundary(start)
+    // Trim to whole words when a space is nearby and does not clip the matched span.
+    if start > 0 && (try text.find_from(" ", start)).ok() is .Some(gap) && gap < from && gap - start <= MAX_TRIM { start = gap + 1 }
+    if end < text.len() {
+        let cut = end
+        while cut > to && end - cut < MAX_TRIM && text.byte(cut) != ' ' { cut -= 1 }
+        if cut >= to && text.byte(cut) == ' ' { end = cut }
+    }
+    "${if start > 0 { "…" } else { "" }}${text[start..end].trim()}${if end < text.len() { "…" } else { "" }}"
+}

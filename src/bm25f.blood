@@ -1,0 +1,312 @@
+/// bm25 — Robertson, Zaragoza & Taylor's BM25F multi-field ranking engine.
+///
+/// Each document holds `fields.len()` text fields. A term's frequency in each field is normalized
+/// by that field's length against the corpus mean, scaled by the field's weight, optionally damped
+/// by a field ceiling (`c * tf / (c + tf)`), summed across fields, and saturated once with `k1`.
+/// Each term is weighted by Robertson-Spärck Jones smoothed IDF.
+///
+/// Two optional extensions compose cleanly with the formula:
+/// - **Identifier tiering (`Tier.Partial` / `Tier.Exact`):** callers may mark terms that match a
+///   document's identifier (issue key, slug, SKU). Exact matches always outrank partial matches,
+///   which always outrank pure text matches.
+/// - **Trailing prefix matching (`Query.open`):** the last word of an incomplete query also finds
+///   longer words it starts, only filling in where the whole word is absent, and capped strictly
+///   below the lowest whole-word score in the corpus.
+namespace bm25
+
+/// Default BM25 term-frequency saturation parameter.
+pub const DEFAULT_K1: f64 = 1.2
+
+/// Default BM25 field-length normalization parameter.
+pub const DEFAULT_B: f64 = 0.75
+
+/// Default weight of a prefix-as-you-type match relative to a whole-word match.
+pub const DEFAULT_PREFIX_SHARE: f64 = 0.5
+
+/// Default term-frequency boost when a query term matches a document's identifier.
+pub const DEFAULT_BOOST_WEIGHT: f64 = 10.0
+
+/// Configuration for one searchable text field in BM25F.
+@derive(Copy, Show)
+pub struct Field {
+    /// Relative importance of a mention in this field.
+    pub weight: f64 = 1.0
+    /// Length normalization strength in `[0, 1]`.
+    pub b: f64 = DEFAULT_B
+    /// Optional asymptotic ceiling `c` applied as `c * w / (c + w)` to the weighted normalized tf
+    /// of this field, keeping repetitive long fields from outranking concise high-signal fields.
+    pub ceiling: Option<f64> = .None
+}
+
+/// Parameters controlling BM25F saturation, prefix matching, and identifier boosts.
+@derive(Copy, Show)
+pub struct Config {
+    pub k1: f64 = DEFAULT_K1
+    pub prefix_share: f64 = DEFAULT_PREFIX_SHARE
+    pub min_prefix: u64 = DEFAULT_MIN_PREFIX
+    pub max_terms: u64 = DEFAULT_MAX_TERMS
+    pub boost_weight: f64 = DEFAULT_BOOST_WEIGHT
+}
+
+/// Optional identifier match tier for a query term against a document.
+@derive(Copy, Eq, Ord, Show)
+pub enum Tier {
+    None
+    Partial
+    Exact
+}
+
+/// A parsed search query: distinct lowercased terms plus an optional trailing prefix term.
+@derive(Eq, Show)
+pub struct Query {
+    pub terms: Vec<str>
+    pub open: Option<u64>
+}
+
+pub fn Query.parse(text: str) -> Query { Query.parse_with(text, Config {}) }
+
+pub fn Query.parse_with(text: str, cfg: Config) -> Query {
+    let terms = terms_of_limit(text, cfg.max_terms)
+    let open = open_term(text, terms, cfg.min_prefix)
+    Query { terms, open }
+}
+
+pub fn Query.is_empty(q: Query) -> bool { q.terms.is_empty() }
+
+/// Accumulated per-field token counts for one document against a `Query`.
+pub struct Doc {
+    /// Total words read in each field.
+    pub lens: Vec<u64>
+    /// Term counts flattened as `field * term_count + term`.
+    pub counts: Vec<u64>
+    /// Identifier match tier for each query term.
+    pub tiers: Vec<Tier>
+    /// Count of prefix-extending words per field for `Query.open`.
+    pub starts: Vec<u64>
+}
+
+/// Allocates a zeroed `Doc` sized for `field_count` fields and `q.terms.len()` terms.
+pub fn Doc.new(field_count: u64, q: Query) -> Doc {
+    let term_count = q.terms.len()
+    Doc {
+        lens: Vec.filled(field_count, 0),
+        counts: Vec.filled(field_count * term_count, 0),
+        tiers: Vec.filled(term_count, Tier.None),
+        starts: Vec.filled(field_count, 0),
+    }
+}
+
+/// Sets the identifier match tier for `term` on this document.
+pub fn Doc.set_tier(mut d: Doc, term: u64, tier: Tier) { d.tiers[term] = tier }
+
+/// Streams the words of `text` directly into `field`, updating word length, term counts,
+/// and prefix-extension counts with zero intermediate token allocations.
+pub fn Doc.read_field(mut d: Doc, field: u64, text: str, q: Query) {
+    let n = q.terms.len()
+    let base = field * n
+    let at: u64 = 0
+    while next_word(text, at) is .Some(w) {
+        d.lens[field] += 1
+        for t in 0..n {
+            if is_word(text, w, q.terms[t]) { d.counts[base + t] += 1 }
+        }
+        if q.open is .Some(t) && goes_on(text, w, q.terms[t]) { d.starts[field] += 1 }
+        at = w.to
+    }
+}
+
+/// Occurrences of `term` in `field`.
+pub fn Doc.count(d: Doc, field: u64, term: u64) -> u64 { d.counts[field * d.tiers.len() + term] }
+
+/// Whether `d` matches `term` via its identifier tier or any text field.
+pub fn Doc.has_term(d: Doc, term: u64) -> bool {
+    if d.tiers[term] != Tier.None { return true }
+    let n = d.tiers.len()
+    for f in 0..d.lens.len() {
+        if d.counts[f * n + term] > 0 { return true }
+    }
+    false
+}
+
+/// Whether any field in `d` has a prefix-extending word for the open term.
+pub fn Doc.has_start(d: Doc) -> bool {
+    for c in d.starts {
+        if c > 0 { return true }
+    }
+    false
+}
+
+/// Whether `d` matches at least one query term or its open prefix.
+pub fn Doc.matches(d: Doc) -> bool {
+    for t in 0..d.tiers.len() {
+        if d.has_term(t) { return true }
+    }
+    d.has_start()
+}
+
+/// Returns `open` when `d` has no whole-word match for `open` so prefix matches fill in.
+pub fn Doc.filled_in(d: Doc, open: Option<u64>) -> Option<u64> {
+    if open is .Some(t) && !d.has_term(t) && d.has_start() { .Some(t) } else { .None }
+}
+
+/// Whether `field` matched any query term (or the active `filled_in` open prefix).
+pub fn Doc.field_matched(d: Doc, field: u64, filled: Option<u64>) -> bool {
+    for t in 0..d.tiers.len() {
+        if d.count(field, t) > 0 || (filled == .Some(t) && d.starts[field] > 0) { return true }
+    }
+    false
+}
+
+/// Robertson-Spärck Jones smoothed inverse document frequency for `df` of `n` documents.
+pub fn idf(doc_count: f64, doc_freq: u64) -> f64 {
+    std.f64.ln((doc_count - doc_freq.to_f64() + 0.5) / (doc_freq.to_f64() + 0.5) + 1.0)
+}
+
+/// Corpus-wide BM25F statistics computed over a slice of `Doc`s.
+pub struct Stats {
+    pub fields: Vec<Field>
+    pub config: Config
+    /// Mean word length of each field across the corpus.
+    pub means: Vec<f64>
+    /// Smoothed IDF of each query term.
+    pub idf: Vec<f64>
+    /// Strict upper bound on pure text score (used to stratify identifier tiers).
+    pub top: f64
+    /// Open prefix term index, if any.
+    pub open: Option<u64>
+    /// Smoothed IDF of matching the open term or a word it starts.
+    pub open_idf: f64 = 0.0
+    /// Upper bound on prefix-only contribution (never exceeds any whole-word match).
+    pub cap: f64 = 0.0
+}
+
+/// Computes corpus statistics for `docs` under `fields`, `q`, and `cfg`.
+pub fn Stats.compute(fields: [Field], docs: [Doc], q: Query, cfg: Config) -> Stats {
+    let n = docs.len().to_f64()
+    let fvec: Vec<Field> = [f for f in fields]
+    let s = Stats { fields: fvec, config: cfg, means: [], idf: [], top: 0.0, open: q.open }
+    for f in 0..fields.len() {
+        let words: u64 = 0
+        for d in docs { words += d.lens[f] }
+        s.means.push(if docs.is_empty() { 0.0 } else { words.to_f64() / n })
+    }
+    for t in 0..q.terms.len() {
+        let df: u64 = 0
+        for d in docs {
+            if d.has_term(t) { df += 1 }
+        }
+        let term_idf = idf(n, df)
+        s.idf.push(term_idf)
+        s.top += term_idf * (cfg.k1 + 1.0)
+    }
+    if q.open is .Some(t) {
+        let df: u64 = 0
+        for d in docs {
+            if d.has_term(t) || d.has_start() { df += 1 }
+        }
+        s.open_idf = idf(n, df)
+        s.cap = cfg.prefix_share * s.open_idf * (cfg.k1 + 1.0)
+        for d in docs {
+            if d.has_term(t) { s.cap = std.f64.min(s.cap, s.worth(d, t)) }
+        }
+    }
+    s
+}
+
+/// Length-normalized frequency of `count` occurrences in field `f` of `d`.
+priv fn Stats.frequency(s: Stats, d: Doc, f: u64, count: u64) -> f64 {
+    // A field that holds a word has a mean above zero.
+    if count == 0 { return 0.0 }
+    let b = s.fields[f].b
+    count.to_f64() / (1.0 - b + b * d.lens[f].to_f64() / s.means[f])
+}
+
+/// Weighted sum across all fields for either whole-word `term` (`.Some(t)`) or open prefix (`.None`).
+priv fn Stats.weigh(s: Stats, d: Doc, term: Option<u64>) -> f64 {
+    let sum: f64 = 0.0
+    for f in 0..s.fields.len() {
+        let count: u64 = match term {
+            .Some(t) => d.count(f, t),
+            .None => d.starts[f],
+        }
+        let w = s.fields[f].weight * s.frequency(d, f, count)
+        sum += match s.fields[f].ceiling {
+            .Some(c) => c * w / (c + w),
+            .None => w,
+        }
+    }
+    sum
+}
+
+/// Contribution of whole-word term `t` to document `d`.
+pub fn Stats.worth(s: Stats, d: Doc, t: u64) -> f64 {
+    let tf = s.weigh(d, .Some(t))
+    if d.tiers[t] != Tier.None { tf += s.config.boost_weight }
+    let k1 = s.config.k1
+    s.idf[t] * (k1 + 1.0) * tf / (k1 + tf)
+}
+
+/// Full BM25F score for document `d`. Comparable only within one `Stats`.
+pub fn Stats.score(s: Stats, d: Doc) -> f64 {
+    let total: f64 = 0.0
+    let best = Tier.None
+    for t in 0..d.tiers.len() {
+        total += s.worth(d, t)
+        if d.tiers[t] > best { best = d.tiers[t] }
+    }
+    if d.filled_in(s.open) is .Some(_) {
+        // Saturation keeps this strictly below `s.cap`, and so below every whole-word match.
+        let tf = s.weigh(d, .None)
+        total += s.cap * tf / (s.config.k1 + tf)
+    }
+    // `total` stays below `s.top`, so each identifier tier outranks all below it.
+    match best {
+        .None => total,
+        .Partial => total + s.top,
+        .Exact => total + 2.0 * s.top,
+    }
+}
+
+/// Per-term IDF weights adjusted for `d`: if `d` filled in `s.open` via prefix matching,
+/// that term's weight is `prefix_share * open_idf`. Useful for snippet extraction.
+pub fn Stats.effective_idf(s: Stats, d: Doc) -> Vec<f64> {
+    let out = s.idf.clone()
+    if d.filled_in(s.open) is .Some(t) { out[t] = s.config.prefix_share * s.open_idf }
+    out
+}
+
+/// One ranked match: index into the caller's document slice and its BM25F score.
+@derive(Copy, Eq, Show)
+pub struct Ranked {
+    pub doc: u64
+    pub score: f64
+}
+
+/// Ranks all matching documents in `docs` descending by score, breaking ties by document index.
+pub fn rank_with_stats(docs: [Doc], stats: Stats) -> Vec<Ranked> {
+    let ranked: Vec<Ranked> = []
+    for i in 0..docs.len() {
+        if !docs[i].matches() { continue }
+        ranked.push(Ranked { doc: i, score: stats.score(docs[i]) })
+    }
+    ranked.sort_by { a, b =>
+        if a.score > b.score { .Less } else if a.score < b.score { .Greater } else if a.doc < b.doc { .Less } else if a.doc > b.doc { .Greater } else { .Equal }
+    }
+    ranked
+}
+
+/// Convenience helper: ranks plain single-field texts with default BM25 parameters.
+pub fn search_texts(texts: [str], query_text: str) -> Vec<Ranked> {
+    let cfg = Config {}
+    let q = Query.parse_with(query_text, cfg)
+    if q.is_empty() { return [] }
+    let fields = [Field {}]
+    let docs: Vec<Doc> = []
+    for text in texts {
+        let d = Doc.new(1, q)
+        d.read_field(0, text, q)
+        docs.push(d)
+    }
+    let stats = Stats.compute(fields, docs, q, cfg)
+    rank_with_stats(docs, stats)
+}

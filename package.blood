@@ -1,0 +1,10 @@
+/// bm25 — Pure Blood BM25/BM25F full-text ranking, tokenizer, and snippet extractor.
+/// Zero ambient IO (`caps: []`), zero external dependencies.
+Package {
+    name: "bm25"
+    version: "0.1.0"
+    toolchain: "0.0.26"
+    src: "src"
+    caps: []
+    test_caps: []
+}

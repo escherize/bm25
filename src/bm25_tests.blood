@@ -1,0 +1,157 @@
+/// Unit and allocation-budget tests for `bm25`.
+namespace bm25.tests
+
+priv fn near(a: f64, b: f64) -> bool { a - b < 0.000001 && b - a < 0.000001 }
+
+test "tokenizer: words are runs of letters and digits, and compound keys stay intact" {
+    assert bm25.terms_of("Fix DRIP-125, the BM25F_ranker (café–Straße)!") == ["fix", "drip-125", "the", "bm25f", "ranker", "café", "straße"]
+    assert bm25.terms_of("fix FIX Fix") == ["fix"] && bm25.terms_of(" -- !? — ").is_empty()
+    assert bm25.terms_of("2026-12-27") == ["2026", "12", "27"]
+    assert bm25.terms_of("in-review") == ["in", "review"]
+    assert bm25.terms_of("DRIP-12b") == ["drip", "12b"]
+}
+
+test "bm25: exact score matches k1=1.2, b=0.75 and smoothed Robertson-Spärck Jones IDF" {
+    let fields = [bm25.Field { weight: 3.0 }]
+    let cfg = bm25.Config {}
+    let q = bm25.Query.parse_with("ALPHA", cfg)
+    let texts = ["alpha beta", "beta gamma delta epsilon", "zeta eta theta"]
+    let docs: Vec<bm25.Doc> = []
+    for t in texts {
+        let d = bm25.Doc.new(1, q)
+        d.read_field(0, t, q)
+        docs.push(d)
+    }
+    let stats = bm25.Stats.compute(fields, docs, q, cfg)
+    let ranked = bm25.rank_with_stats(docs, stats)
+    let expected_idf = std.f64.ln(2.5 / 1.5 + 1.0)
+    let expected_tf = 3.0 / (0.25 + 0.75 * 2.0 / 3.0)
+    assert ranked.len() == 1 && ranked[0].doc == 0
+    assert near(ranked[0].score, expected_idf * 2.2 * expected_tf / (1.2 + expected_tf))
+}
+
+test "bm25: search_texts ranks rare terms and shorter documents higher" {
+    let texts: Vec<str> = ["server plan" for _ in 0..8]
+    texts.push("quasar plan")
+    let ranked = bm25.search_texts(texts, "server quasar")
+    assert ranked.len() == 9 && ranked[0].doc == 8
+    assert ranked[0].score > 3.0 * ranked[1].score
+
+    let len_hits = bm25.search_texts(["mutex ${"extra filler words ".repeat(10)}", "mutex only"], "mutex")
+    assert [r.doc for r in len_hits] == [1, 0]
+    assert bm25.search_texts(texts, " ?! ").is_empty()
+}
+
+test "bm25f: field ceiling stops repetitive long logs from outranking a crisp title" {
+    let fields = [
+        bm25.Field { weight: 3.0, b: 0.75, ceiling: .None },
+        bm25.Field { weight: 1.0, b: 0.75, ceiling: .Some(1.5) },
+    ]
+    let cfg = bm25.Config {}
+    let q = bm25.Query.parse_with("deadlock", cfg)
+    let (some, every) = ("", "")
+    for i in 0..200 {
+        some.push("ok step ${i} ${if i % 10 == 0 { "deadlock absent" } else { "in time" }}\n")
+        every.push("step ${i} deadlock deadlock deadlock\n")
+    }
+    let pairs = [
+        ("Fix the deadlock", ""),
+        ("Nightly run", some),
+        ("Full run", every),
+        ("Other", ""),
+    ]
+    let docs: Vec<bm25.Doc> = []
+    for p in pairs {
+        let d = bm25.Doc.new(2, q)
+        d.read_field(0, p.0, q)
+        d.read_field(1, p.1, q)
+        docs.push(d)
+    }
+    let stats = bm25.Stats.compute(fields, docs, q, cfg)
+    let ranked = bm25.rank_with_stats(docs, stats)
+    assert [r.doc for r in ranked] == [0, 2, 1]
+    assert docs[0].field_matched(0, docs[0].filled_in(q.open))
+    assert !docs[0].field_matched(1, docs[0].filled_in(q.open))
+}
+
+test "bm25f: identifier tiers strictly stratify exact > partial > text" {
+    let fields = [bm25.Field { weight: 3.0 }]
+    let cfg = bm25.Config {}
+    let q = bm25.Query.parse_with("drip-1", cfg)
+    let docs: Vec<bm25.Doc> = []
+    for i in 0..3 {
+        let d = bm25.Doc.new(1, q)
+        if i == 0 {
+            d.set_tier(0, bm25.Tier.Exact)
+            d.read_field(0, "Exact node", q)
+        } else if i == 1 {
+            d.set_tier(0, bm25.Tier.Partial)
+            d.read_field(0, "Partial node", q)
+        } else {
+            d.read_field(0, "DRIP-1 DRIP-1 drip-1", q)
+        }
+        docs.push(d)
+    }
+    let stats = bm25.Stats.compute(fields, docs, q, cfg)
+    let ranked = bm25.rank_with_stats(docs, stats)
+    assert [r.doc for r in ranked] == [0, 1, 2]
+}
+
+test "bm25f: trailing prefix matches never outrank whole-word matches" {
+    let fields = [
+        bm25.Field { weight: 3.0, b: 0.75, ceiling: .None },
+        bm25.Field { weight: 1.0, b: 0.75, ceiling: .Some(1.5) },
+    ]
+    let cfg = bm25.Config {}
+    let q = bm25.Query.parse_with("crit", cfg)
+    assert q.open == .Some(0)
+    let pairs = [
+        ("Nightly run of everything there is", "crit ${"and more words that say nothing here ".repeat(200)}"),
+        ("critical", ""),
+        ("critical critic criticism", ""),
+        ("crit kinds", ""),
+    ]
+    let docs: Vec<bm25.Doc> = []
+    for p in pairs {
+        let d = bm25.Doc.new(2, q)
+        d.read_field(0, p.0, q)
+        d.read_field(1, p.1, q)
+        docs.push(d)
+    }
+    let stats = bm25.Stats.compute(fields, docs, q, cfg)
+    let ranked = bm25.rank_with_stats(docs, stats)
+    assert ranked[0].doc == 3 && ranked[1].doc == 0
+    assert ranked[1].score > ranked[2].score && ranked[3].score > 0.0
+    // Trailing space disables prefix matching.
+    assert bm25.Query.parse_with("crit ", cfg).open is .None
+    assert bm25.Query.parse_with("c", cfg).open is .None
+    assert bm25.Query.parse_with("12", cfg).open is .None
+    assert bm25.Query.parse_with("DRIP-1", cfg).open is .None
+}
+
+test "snippet: centers highest-IDF mention, strips Markdown, and respects UTF-8 boundaries" {
+    let filler = "common words go here "
+    let raw = "## Heading\n\n${filler.repeat(20)}\n\n> The **`zebra`** crossed\tthe road\n\n${filler.repeat(20)}"
+    let clean = bm25.plain(raw)
+    let terms = ["common", "zebra"]
+    let idf: [f64; 2] = [0.2, 3.5]
+    let spots = bm25.spots_in(clean, terms, .None)
+    let excerpt = bm25.extract(clean, spots, idf, bm25.DEFAULT_SNIPPET_BYTES)
+    assert excerpt.contains("The zebra crossed the road") && !excerpt.contains("\n") && !excerpt.contains("`")
+    assert excerpt.starts_with("…") && excerpt.ends_with("…") && excerpt.len() > 100 && excerpt.len() <= 146
+    let at = excerpt.find("zebra")?
+    assert at > 40 && at < 100
+
+    let uni = "${"é—".repeat(100)} lynx ${"é—".repeat(100)}"
+    let uni_spots = bm25.spots_in(uni, ["lynx"], .None)
+    assert bm25.extract(uni, uni_spots, [2.0f64], bm25.DEFAULT_SNIPPET_BYTES).contains(" lynx ")
+}
+
+@budget(max_heap_allocs: 20_000)
+priv fn frugal_search(texts: [str], query: str) -> Vec<bm25.Ranked> { bm25.search_texts(texts, query) }
+
+test "bm25: a thousand documents stay within a tight allocation budget" {
+    let texts: Vec<str> = ["Node ${i} about topic t${i % 37} ${"some words about it ".repeat(6)}" for i in 0..1000]
+    let ranked = frugal_search(texts, "topic t36 words")
+    assert ranked.len() == 1000 && ranked[0].doc % 37 == 36
+}

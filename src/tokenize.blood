@@ -1,0 +1,160 @@
+/// bm25 — Tokenizer, query term extraction, and Markdown plain-text stripping.
+namespace bm25
+
+/// The shortest trailing query word, in bytes, that also matches longer words it starts.
+pub const DEFAULT_MIN_PREFIX: u64 = 2
+
+/// The default maximum number of distinct query terms kept by `terms_of`.
+pub const DEFAULT_MAX_TERMS: u64 = 32
+
+/// A word of some text, as byte offsets `from..to`: a run of letters and digits, or a compound
+/// key token (`[A-Za-z][A-Za-z0-9]{1,9}-[0-9]+`, such as `DRIP-125` or `UTF-8`).
+@derive(Copy, Eq, Show)
+pub struct Word {
+    pub from: u64
+    pub to: u64
+    /// Byte offset of the hyphen in a compound key token; equals `from` in any other word.
+    pub dash: u64
+    pub ascii: bool
+}
+
+priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+priv fn is_word_char(s: str, i: u64) -> bool {
+    let c = s.byte(i)
+    if c < 128 { std.text.is_ascii_alnum(c) } else { std.text.is_alphanumeric(std.text.decode_char(s, i).c) }
+}
+
+/// The first word at or after byte offset `start`, which must not lie within a word.
+pub fn next_word(text: str, start: u64) -> Option<Word> {
+    // Every byte of every text passes through these two loops, so ASCII takes no call in them.
+    let s: [u8] = text
+    let n = s.len()
+    let i = start
+    while i < n {
+        let c = s[i]
+        if c < 128 {
+            let l = c | 32
+            if (l >= 'a' && l <= 'z') || (c >= '0' && c <= '9') { break }
+            i += 1
+        } else {
+            let d = std.text.decode_char(text, i)
+            if std.text.is_alphanumeric(d.c) { break }
+            i += d.len
+        }
+    }
+    if i >= n { return .None }
+    let w = Word { from: i, to: i, dash: i, ascii: true }
+    while w.to < n {
+        let c = s[w.to]
+        if c < 128 {
+            let l = c | 32
+            if !((l >= 'a' && l <= 'z') || (c >= '0' && c <= '9')) { break }
+            w.to += 1
+        } else {
+            let d = std.text.decode_char(text, w.to)
+            if !std.text.is_alphanumeric(d.c) { break }
+            w.ascii = false
+            w.to += d.len
+        }
+    }
+    // `UTF-8` is read this way too, which does no harm: its parts match on their own as well.
+    let long = w.to - w.from
+    if !w.ascii || long < 2 || long > 10 || is_digit(s[w.from]) || w.to + 1 >= n || s[w.to] != '-' { return .Some(w) }
+    let end = w.to + 1
+    while end < n && is_digit(s[end]) { end += 1 }
+    if end == w.to + 1 || (end < n && is_word_char(text, end)) { return .Some(w) }
+    .Some(Word { from: w.from, to: end, dash: w.to, ascii: true })
+}
+
+/// Whether `s[from..to]` equals `term` (which must already be lower case).
+priv fn same(s: str, from: u64, to: u64, ascii: bool, term: str) -> bool {
+    if !ascii { return std.text.lower(s[from..to]) == term }
+    if to - from != term.len() { return false }
+    for i in 0..term.len() {
+        if std.text.ascii_lower(s.byte(from + i)) != term.byte(i) { return false }
+    }
+    true
+}
+
+/// Whether word `w` of `s` matches lowercased `term`. A compound key token also matches either half.
+pub fn is_word(s: str, w: Word, term: str) -> bool {
+    if same(s, w.from, w.to, w.ascii, term) { return true }
+    w.dash > w.from && (same(s, w.from, w.dash, true, term) || same(s, w.dash + 1, w.to, true, term))
+}
+
+/// Whether word `w` of `s` strictly extends lowercased `term` as a prefix.
+pub fn goes_on(s: str, w: Word, term: str) -> bool {
+    if !w.ascii {
+        let low = std.text.lower(s[w.from..w.to])
+        return low.len() > term.len() && low.starts_with(term)
+    }
+    w.to - w.from > term.len() && same(s, w.from, w.from + term.len(), true, term)
+}
+
+/// The distinct lowercased words of `text`, up to `DEFAULT_MAX_TERMS`.
+pub fn terms_of(text: str) -> Vec<str> { terms_of_limit(text, DEFAULT_MAX_TERMS) }
+
+/// The distinct lowercased words of `text`, up to `max_terms`.
+pub fn terms_of_limit(text: str, max_terms: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let at: u64 = 0
+    while next_word(text, at) is .Some(w) {
+        let term = std.text.lower(text[w.from..w.to])
+        if !out.contains(term) && out.len() < max_terms { out.push(term) }
+        at = w.to
+    }
+    out
+}
+
+/// Index into `terms` of the trailing word eligible for prefix-as-you-type matching.
+/// Requires `text` to end directly on that word, length `>= min_prefix`, not a hyphenated key,
+/// and at least one non-digit byte (so `DRIP-1` and `12` do not match prefixes).
+pub fn open_term(text: str, terms: [str], min_prefix: u64) -> Option<u64> {
+    let last: Option<Word> = .None
+    let at: u64 = 0
+    while next_word(text, at) is .Some(w) {
+        last = .Some(w)
+        at = w.to
+    }
+    let .Some(w) = last else { return .None }
+    if w.to < text.len() || w.to - w.from < min_prefix || w.dash > w.from { return .None }
+    let letters: bool = false
+    for i in w.from..w.to { if !is_digit(text.byte(i)) { letters = true } }
+    if !letters { return .None }
+    let term = std.text.lower(text[w.from..w.to])
+    for t in 0..terms.len() {
+        if terms[t] == term { return .Some(t) }
+    }
+    .None
+}
+
+/// `raw` collapsed to one plain line, stripping Markdown headings (`#`), blockquotes (`>`),
+/// inline code backticks, and bold (`**`).
+pub fn plain(raw: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let (gap, line_start) = (false, true)
+    let i: u64 = 0
+    while i < raw.len() {
+        let c = raw.byte(i)
+        i += 1
+        if c <= ' ' || c == 127 {
+            gap = true
+            if c == '\n' { line_start = true }
+            continue
+        }
+        // Headings and quotes.
+        if line_start && (c == '#' || c == '>') { continue }
+        line_start = false
+        if c == '`' || (c == '*' && i < raw.len() && raw.byte(i) == '*') {
+            if c == '*' { i += 1 }
+            // Between two letters the mark kept them apart.
+            if out.len() > 0 && i < raw.len() && std.text.is_ascii_alnum(out.view_of()[out.len() - 1]) && std.text.is_ascii_alnum(raw.byte(i)) { gap = true }
+            continue
+        }
+        if gap && out.len() > 0 { out.push_byte(' ') }
+        gap = false
+        out.push_byte(c)
+    }
+    out.to_str() ?? ""
+}
