@@ -2,8 +2,8 @@
 /// Zero ambient IO (`caps: []`), zero external dependencies.
 Package {
     name: "bm25"
-    version: "0.1.0"
-    toolchain: "0.0.26"
+    version: "0.1.1"
+    toolchain: "0.0.27"
     src: "src"
     caps: []
     test_caps: []

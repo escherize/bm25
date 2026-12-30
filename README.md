@@ -1,6 +1,6 @@
 # bm25
 
-A pure Blood (`v0.0.26`) BM25 / BM25F full-text ranking engine, Unicode-aware tokenizer, and IDF-weighted snippet extractor.
+A pure Blood (`v0.0.27`) BM25 / BM25F full-text ranking engine, Unicode-aware tokenizer, and IDF-weighted snippet extractor.
 
 - **Zero ambient I/O** (`caps: []`, `test_caps: []`)
 - **Zero external dependencies** (Blood `std` only)
